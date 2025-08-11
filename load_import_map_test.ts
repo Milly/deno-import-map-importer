@@ -1,5 +1,6 @@
-import { assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { assertEquals, assertRejects, unimplemented } from "@std/assert";
+import { join, toFileUrl } from "@std/path";
+import { assertSpyCallArg, spy, stub } from "@std/testing/mock";
 import { loadImportMap } from "./load_import_map.ts";
 
 const testDir = join(Deno.cwd(), "test_fixtures");
@@ -292,5 +293,157 @@ Deno.test("loadImportMap - custom loader errors are propagated", async () => {
     () => loadImportMap(importMapPath, { loader: errorLoader }),
     Error,
     "Custom loader error",
+  );
+});
+
+Deno.test("loadImportMap - loads from remote URL", async () => {
+  // Mock fetch for testing
+  const expectedImportMap = {
+    imports: {
+      "@remote/": "./remote/",
+      "lodash": "https://cdn.skypack.dev/lodash",
+    },
+  };
+  using _fetchStub = stub(globalThis, "fetch", () => {
+    const body = JSON.stringify(expectedImportMap);
+    const response = new Response(body, {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    return Promise.resolve(response);
+  });
+
+  // Load from a remote URL
+  const remoteUrl = "https://example.com/import_map.json";
+  const result = await loadImportMap(remoteUrl);
+
+  // Check that relative paths are resolved relative to the remote URL
+  assertEquals(
+    result.imports["@remote/"],
+    "https://example.com/remote/",
+  );
+  // Check that absolute URLs remain unchanged
+  assertEquals(
+    result.imports["lodash"],
+    "https://cdn.skypack.dev/lodash",
+  );
+});
+
+Deno.test("loadImportMap - load from file URL", async () => {
+  await Deno.mkdir(testDir, { recursive: true });
+
+  const importMapPath = join(testDir, "file_url.json");
+  const importMapContent = {
+    imports: {
+      "@file/": "./file/",
+    },
+  };
+
+  await Deno.writeTextFile(
+    importMapPath,
+    JSON.stringify(importMapContent, null, 2),
+  );
+
+  try {
+    // Load from file URL
+    const fileUrl = toFileUrl(importMapPath).href;
+    const result = await loadImportMap(fileUrl);
+
+    // Check that relative paths are resolved to file URLs
+    assertEquals(
+      result.imports["@file/"],
+      new URL("./file/", `file://${testDir}/`).href,
+    );
+  } finally {
+    await Deno.remove(testDir, { recursive: true });
+  }
+});
+
+Deno.test("loadImportMap - custom loader takes precedence over built-in loaders", async () => {
+  // Mock fetch that should NOT be called
+  using _fetchStub = stub(globalThis, "fetch", () => unimplemented());
+
+  // Custom loader that returns a specific import map
+  const customLoader = (_path: string) => {
+    return {
+      imports: {
+        "@custom/": "./custom/",
+      },
+    };
+  };
+  const customLoaderSpy = spy(customLoader);
+
+  // Load import map using custom loader
+  const remoteUrl = "https://example.com/import_map.json";
+  const result = await loadImportMap(remoteUrl, {
+    loader: customLoaderSpy,
+  });
+
+  // Check that custom loader result is used
+  assertEquals(
+    result.imports["@custom/"],
+    "https://example.com/custom/",
+  );
+  // Check that custom loader was called with the URL
+  assertSpyCallArg(customLoaderSpy, 0, 0, remoteUrl);
+});
+
+Deno.test("loadImportMap - remote loader handles HTTP errors", async () => {
+  // Mock fetch to return 404
+  using _fetchStub = stub(globalThis, "fetch", () => {
+    const response = new Response("404 Not Found", {
+      status: 404,
+      statusText: "Not Found",
+    });
+    return Promise.resolve(response);
+  });
+
+  // Check that throws an erro if the remote import map is not found
+  const remoteUrl = "https://example.com/not_found.json";
+  await assertRejects(
+    () => loadImportMap(remoteUrl),
+    Error,
+    "Failed to load import map from https://example.com/not_found.json: Not Found",
+  );
+});
+
+Deno.test("loadImportMap - remote loader handles invalid JSON", async () => {
+  // Mock fetch to return invalid JSON
+  using _fetchStub = stub(globalThis, "fetch", () => {
+    const invalidJson = "{ invalid json";
+    const response = new Response(invalidJson, {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    return Promise.resolve(response);
+  });
+
+  const remoteUrl = "https://example.com/invalid.json";
+  await assertRejects(
+    () => loadImportMap(remoteUrl),
+    SyntaxError,
+  );
+});
+
+Deno.test("loadImportMap - remote loader handles invalid import map structure", async () => {
+  const invalidContent = {
+    // Missing required 'imports' field
+    scopes: {},
+  };
+
+  // Mock fetch to return invalid import map structure
+  using _fetchStub = stub(globalThis, "fetch", () => {
+    const invalidImportMap = JSON.stringify(invalidContent);
+    const response = new Response(invalidImportMap, {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    return Promise.resolve(response);
+  });
+
+  const remoteUrl = "https://example.com/invalid_structure.json";
+  await assertRejects(
+    () => loadImportMap(remoteUrl),
+    Error,
   );
 });

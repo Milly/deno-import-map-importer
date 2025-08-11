@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, join, toFileUrl } from "@std/path";
+import { fromFileUrl, isAbsolute, join, toFileUrl } from "@std/path";
 import { ensure } from "@core/unknownutil";
 import type { ImportMap } from "./import_map.ts";
 import { isImportMap } from "./import_map.ts";
@@ -50,7 +50,7 @@ export interface LoadImportMapOptions {
  * This ensures that relative paths work correctly regardless of where the
  * import map is loaded from.
  *
- * @param path - Path to the import map JSON file (can be relative or absolute)
+ * @param path - Path to the import map JSON file (can be relative, absolute or URL)
  * @param options - Optional loading options
  * @returns A promise that resolves to the loaded and normalized ImportMap
  * @throws When the loading fails or the import map is invalid
@@ -63,8 +63,11 @@ export interface LoadImportMapOptions {
  * // Load from an absolute path
  * const importMap2 = await loadImportMap("/path/to/import_map.json");
  *
+ * // Load from a remote URL
+ * const importMap3 = await loadImportMap("https://example.com/import_map.json");
+ *
  * // Load with a custom loader
- * const importMap3 = await loadImportMap("./config/import_map.json", {
+ * const importMap4 = await loadImportMap("./config/import_map.json", {
  *   loader: customLoaderFunction,
  * });
  * ```
@@ -94,21 +97,35 @@ export async function loadImportMap(
   path: string,
   options: LoadImportMapOptions = {},
 ): Promise<ImportMap> {
-  const { loader = fsImportMapLoader } = options;
-
   // Resolve the path to absolute if it's relative
-  const absolutePath = isAbsolute(path) ? path : join(Deno.cwd(), path);
+  // Otherwise (URL or absolute path), use it as-is
+  const absolutePath = isUrl(path) || isAbsolute(path)
+    ? path
+    : join(Deno.cwd(), path);
 
-  // Load the import map using the provided loader
-  const importMap = await loader(absolutePath);
+  // Load the import map
+  let importMap: ImportMap;
+  if (options.loader) {
+    // Use the custom loader if provided
+    importMap = await options.loader(absolutePath);
+  } else if (!isUrl(path) || path.startsWith("file:")) {
+    // Use the file system loader, if not a URL or file URL
+    importMap = await fsImportMapLoader(absolutePath);
+  } else {
+    // Use the remote loader, otherwise
+    importMap = await remoteImportMapLoader(path);
+  }
 
-  // Get the directory of the import map file for resolving relative paths
-  const importMapDir = dirname(absolutePath);
+  // Get the base url of the import map
+  const importMapUrl = isUrl(absolutePath)
+    ? absolutePath
+    : toFileUrl(absolutePath).href;
+  const baseUrl = new URL(".", importMapUrl);
 
   // Resolve relative paths in imports
   const resolvedImports: Record<string, string> = {};
   for (const [key, value] of Object.entries(importMap.imports)) {
-    resolvedImports[key] = resolveImportPath(value, importMapDir);
+    resolvedImports[key] = resolveImportPath(value, baseUrl);
   }
 
   // Resolve relative paths in scopes if they exist
@@ -117,14 +134,14 @@ export async function loadImportMap(
     resolvedScopes = {};
     for (const [scopeKey, scopeImports] of Object.entries(importMap.scopes)) {
       // Resolve the scope key itself if it's relative
-      const resolvedScopeKey = resolveImportPath(scopeKey, importMapDir);
+      const resolvedScopeKey = resolveImportPath(scopeKey, baseUrl);
 
       // Resolve the imports within this scope
       const resolvedScopeImports: Record<string, string> = {};
       for (const [importKey, importValue] of Object.entries(scopeImports)) {
         resolvedScopeImports[importKey] = resolveImportPath(
           importValue,
-          importMapDir,
+          baseUrl,
         );
       }
 
@@ -142,15 +159,45 @@ export async function loadImportMap(
  * File system import map loader.
  *
  * Reads the file from disk, parses the JSON, and validates the structure.
- * This is the built-in loader used when no custom loader is provided.
+ * This is the built-in loader for local file system.
  *
- * @param path - The absolute path to the import map file
- * @returns A promise that resolves to the loaded and validated ImportMap
+ * @param path - The absolute path or file: URL to the import map file
+ * @returns A promise that resolves to the validated import map object
  */
 async function fsImportMapLoader(path: string): Promise<ImportMap> {
+  // Convert file URL to path if needed
+  const filePath = isUrl(path) ? fromFileUrl(path) : path;
+
   // Read and parse the import map file
-  const content = await Deno.readTextFile(path);
+  const content = await Deno.readTextFile(filePath);
   const rawImportMap = JSON.parse(content);
+
+  // Validate the import map structure
+  const importMap = ensure(rawImportMap, isImportMap);
+
+  return importMap;
+}
+
+/**
+ * Remote import map loader.
+ *
+ * Fetches the import map from a URL, parses the JSON, and validates the structure.
+ * This can the built-in loader for remote.
+ *
+ * @param url - The URL to fetch the import map from
+ * @returns A promise that resolves to the validated import map object
+ */
+async function remoteImportMapLoader(url: string): Promise<ImportMap> {
+  // Fetch the import map from the URL
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(
+      `Failed to load import map from ${url}: ${response.statusText}`,
+    );
+  }
+
+  // Read and parse the import map body
+  const rawImportMap = await response.json();
 
   // Validate the import map structure
   const importMap = ensure(rawImportMap, isImportMap);
@@ -162,24 +209,19 @@ async function fsImportMapLoader(path: string): Promise<ImportMap> {
  * Resolves a path in an import map relative to a base directory.
  *
  * @param path - The path to resolve (can be relative, absolute, or a URL)
- * @param baseDir - The base directory to resolve relative paths against
+ * @param baseUrl - The base URL to resolve path
  * @returns The resolved path as a URL string
  */
-function resolveImportPath(path: string, baseDir: string): string {
+function resolveImportPath(path: string, baseUrl: URL): string {
   // If it's already a URL (http://, https://, file://), return as-is
   if (isUrl(path)) {
     return path;
   }
 
-  // If it's a relative path (starts with ./ or ../)
-  if (path.startsWith("./") || path.startsWith("../")) {
-    const resolvedPath = join(baseDir, path);
-    return toFileUrl(resolvedPath).href;
-  }
-
-  // If it's an absolute path
-  if (isAbsolute(path)) {
-    return toFileUrl(path).href;
+  // If it's an absolute (starts with /) or relative path (./ or ../),
+  // retuns the resolved URL based on the baseUrl
+  if (path.startsWith("/") || path.startsWith("./") || path.startsWith("../")) {
+    return new URL(path, baseUrl).href;
   }
 
   // Otherwise, return as-is (could be a bare specifier or other pattern)
