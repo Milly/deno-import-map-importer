@@ -276,7 +276,7 @@ export class ImportMapImporter {
   // Optimized module content reading
   async #readModuleContent(moduleUrl: URL): Promise<string> {
     if (moduleUrl.protocol === "file:") {
-      return Deno.readTextFile(fromFileUrl(moduleUrl));
+      return Deno.readTextFile(moduleUrl);
     }
 
     const response = await fetch(moduleUrl);
